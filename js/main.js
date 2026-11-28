@@ -1,6 +1,6 @@
 // Copycat: the browser game (input, phases, the HUD and saving).
 // The rules live in world.js, the cat's memory in brain.js and the 3D view in scene3d.js.
-import { newCat, step, features, possible, catchFish, makeFish, teachCourse, runCourse, runSpeed, courseEnd, rowEnd, CAT_LEN, TEACH_SPEED } from './world.js';
+import { newCat, step, features, possible, catchFish, makeFish, rowsAhead, teachCourse, runCourse, runSpeed, courseEnd, rowEnd, CAT_LEN, TEACH_SPEED } from './world.js';
 import { Memory, Recorder } from './brain.js';
 import { teacher } from './teacher.js';
 import { View3D } from './scene3d.js';
@@ -99,6 +99,23 @@ let rewindFrom = null, rewindTo = null;
 let thought = null;      // { action, life } shown above the cat when it uses a memory
 const flash = { jump: 0, dodge: 0, fish: 0 };
 let banner = null;       // { text, life }
+// Hints during your first lesson: one per kind of thing, the first time it comes up.
+let tip = null;          // { text, life }
+let tipsShown = new Set();
+function lessonTips() {
+  if (phase !== 'teach' || memory.lessons > 0) return;
+  const front = cat.s + CAT_LEN / 2;
+  const show = (key, text) => { if (!tipsShown.has(key)) { tipsShown.add(key); tip = { text, life: 2.6 }; } };
+  const [r] = rowsAhead(cat, course, 1);
+  if (r && (r.s - front) / TEACH_SPEED < 1.5) {
+    const cells = r.kind === 'gap' ? ['gap'] : r.lanes;
+    if (r.kind === 'gap') show('gap', 'A hole across the road: jump it');
+    else if (cells[cat.lane] === 'tall') show('tall', 'Tall block: change lanes');
+    else if (cells[cat.lane] === 'low') show('low', 'Low block: jump it, or go round. It will copy whichever you do');
+  }
+  const p = fish.find((q) => q.s > front && !caught.set.has(q.id));
+  if (p && (p.s - front) / TEACH_SPEED < 1.3 && tipsShown.size >= 2) show('fish', 'Fish! Grab them and it will learn to grab them too');
+}
 let lessonsThisRun = 0;
 let lastRun = null;
 let runOver = false;
@@ -121,6 +138,7 @@ function snapshot() {
 }
 
 function startTeach(fresh) {
+  tipsShown = new Set(); tip = null;
   if (fresh) memory = new Memory();
   course = teachCourse();
   fish = makeFish(course, 1);
@@ -295,6 +313,8 @@ function endRewind() {
 
 function update(dt) {
   phaseTimer -= dt;
+  if (tip) { tip.life -= dt; if (tip.life <= 0) tip = null; }
+  lessonTips();
   if (banner) { banner.life -= dt; if (banner.life <= 0) banner = null; }
   if (thought) { thought.life -= dt; if (thought.life <= 0) thought = null; }
   flash.jump = Math.max(0, flash.jump - dt); flash.dodge = Math.max(0, flash.dodge - dt); flash.fish = Math.max(0, flash.fish - dt);
@@ -463,6 +483,7 @@ function overlay() { ctx.fillStyle = PANEL; ctx.fillRect(0, 0, W, H); }
 function drawTitle() {
   overlay();
   const cy = H / 2;
+  if (!view3d.ready) text('loading the cat…', W / 2, H - 28, 13, SUB, 'center', '600');
   text('COPYCAT', W / 2, cy - 150, 72, INK, 'center', '900');
   text('You teach. It runs.', W / 2, cy - 92, 24, TEAL, 'center', '700');
   if (memory.size === 0) {
@@ -612,12 +633,21 @@ function frame(now) {
   if (controlling()) drawControls();
   if (phase === 'toWatch') { overlay(); text('LESSON LEARNED', W / 2, H / 2 - 20, 46, INK, 'center', '900'); text('now it runs alone', W / 2, H / 2 + 28, 20, TEAL, 'center', '700'); }
   if (banner) { ctx.globalAlpha = Math.min(1, banner.life * 2); text(banner.text, W / 2, H * 0.28, 38, INK, 'center', '900'); ctx.globalAlpha = 1; }
+  if (tip && !banner && controlling()) {
+    ctx.globalAlpha = Math.min(1, tip.life * 3);
+    ctx.font = `700 17px ${FONT}`;
+    const tw = Math.min(W - 40, ctx.measureText(tip.text).width + 40);
+    ctx.fillStyle = INK; roundRect(W / 2 - tw / 2, H * 0.24, tw, 38, 19); ctx.fill();
+    text(tip.text, W / 2, H * 0.24 + 20, 17, '#ffffff', 'center', '700');
+    ctx.globalAlpha = 1;
+  }
   if (phase === 'title') drawTitle();
   if (phase === 'end') drawEnd();
   if (phase === 'confirmForget') drawConfirm();
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
+document.getElementById('loading')?.remove();
 
 window.__copycat = { get phase() { return phase; }, get metres() { return metres(); }, get memory() { return memory; }, get rescuesLeft() { return rescuesLeft; }, get cat() { return cat; }, get catLoaded() { return !!view3d.ready; }, get debugSize() { return view3d.debugSize; }, get fish() { return { byCat: fishByCat(), byYou: fishByYou(), total: fish.length }; }, get lastRun() { return lastRun; }, shareText: () => shareText(), get day() { return dayNumber; }, get course() { return course; } };
 if (new URLSearchParams(location.search).has('debug')) window.__view3d = view3d;

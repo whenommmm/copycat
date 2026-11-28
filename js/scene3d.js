@@ -133,6 +133,7 @@ export class View3D {
 
   // Build the meshes for a course. finish: draw the finish line.
   setCourse(course, { finish = false, fish = [] } = {}) {
+    this.blocks = [];
     for (const c of [...this.world.children]) { this.world.remove(c); if (c.isInstancedMesh) c.dispose(); if (c.userData.ownGeometry) c.geometry.dispose(); }
     const end = courseEnd(course);
     // the road: one strip per lane plus a kerb each side, broken where there are holes
@@ -167,6 +168,7 @@ export class View3D {
         m.position.set(laneX(l), BLOCK[type].h / 2, -(r.s + BLOCK_D / 2));
         m.castShadow = true; m.receiveShadow = true;
         this.world.add(m);
+        this.blocks.push(m);
       });
     }
     if (finish) {
@@ -245,6 +247,9 @@ export class View3D {
     }
     this.lastY = view.y;
 
+    // blocks the cat has passed disappear, so they never sweep across the camera
+    for (const m of this.blocks || []) m.visible = m.position.z + view.s < 1.2;
+
     // fish bob and turn; caught ones are gone
     const now = performance.now() / 1000;
     for (const [id, m] of this.fishMeshes) {
@@ -272,7 +277,7 @@ export class View3D {
 
     // camera: low, just behind, drifting a little toward the cat's lane
     const back = this.portrait ? 5.6 : 4.5, up = this.portrait ? 2.8 : 2.2;
-    const cx = view.x * 0.55;
+    const cx = view.x * 0.85;
     const k = Math.min(1, dt * 6);
     this.camera.position.x += (cx - this.camera.position.x) * k;
     this.camera.position.y += (up + view.y * 0.25 - this.camera.position.y) * k;
