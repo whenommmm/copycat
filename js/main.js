@@ -28,7 +28,7 @@ const INK = '#151515', SUB = 'rgba(21,21,21,0.6)', TEAL = '#2f8a98', RED = '#d64
 const FONT = '"Helvetica Neue", Helvetica, Arial, sans-serif';
 
 // ---------- saved progress ----------
-const KEY = 'copycat/v2';
+const KEY = 'copycat/v3'; // v3: the cat also sees fish, so older memories don't fit
 const pad = (n) => String(n).padStart(2, '0');
 const today = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
 const params = new URLSearchParams(location.search);
