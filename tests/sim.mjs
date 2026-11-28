@@ -1,48 +1,31 @@
 // Scripted teachers show the cat the lesson course, then the cat runs a course on its own.
 // Run: node tests/sim.mjs
-import { newCat, step, features, teachCourse, runCourse, runSpeed, TEACH_SPEED, SHAPES, PX_PER_M, CAT_X, CAT_W, seededRandom } from '../js/world.js';
+import { newCat, step, features, possible, teachCourse, runCourse, runSpeed, courseEnd, rowEnd, CAT_LEN, TEACH_SPEED } from '../js/world.js';
 import { Memory, Recorder } from '../js/brain.js';
+import { teacher } from '../js/teacher.js';
 
+export { teacher };
 const DT = 1 / 60;
+const record = (rec, cat, course, speed, action, time) => rec.frame(features(cat, course, speed), possible(cat, action) ? action : 'run', time);
 
-// A teacher: jumps boxes and gaps, ducks birds. "Sloppy" jitters its timing.
-export function teacher(jitter = 0, seed = 1) {
-  const rnd = seededRandom(seed);
-  let plan = null;
-  return (cat, course, speed) => {
-    const f = features(cat, course, speed);
-    const t = f[0];
-    const type = f[1] ? 'box' : f[2] ? 'bird' : f[3] ? 'gap' : f[4] ? 'tall' : null;
-    if (!plan || plan.used) plan = { j: (rnd() - 0.5) * jitter, used: false };
-    if (type === 'box' && t < 0.17 + plan.j && cat.y === 0) { plan.used = true; return { jump: true, duck: false }; }
-    if (type === 'gap' && t < 0.06 + plan.j && cat.y === 0) { plan.used = true; return { jump: true, duck: false }; }
-    if (type === 'tall' && t < 0.2 + plan.j && cat.y === 0) { plan.used = true; return { jump: true, duck: false }; }
-    if (type === 'bird' && t < 0.3 && t > -0.4) return { jump: false, duck: true };
-    return { jump: false, duck: false };
-  };
-}
-
-// Play a course under a controller, recording if a recorder is given. Returns metres reached.
-export function play(course, control, { recorder = null, speedAt = () => TEACH_SPEED, maxSeconds = 120 } = {}) {
+// Play a course under a controller, recording if a recorder is given.
+export function play(course, control, { recorder = null, speedAt = () => TEACH_SPEED, maxSeconds = 150 } = {}) {
   const cat = newCat();
+  const end = courseEnd(course);
   let time = 0;
-  while (!cat.dead && time < maxSeconds) {
+  while (!cat.dead && time < maxSeconds && cat.s < end) {
     const speed = speedAt(time);
-    const input = control(cat, course, speed);
-    if (recorder && (cat.y === 0)) recorder.frame(features(cat, course, speed), input.jump ? 'jump' : input.duck ? 'duck' : 'run', time);
-    step(cat, course, speed, input, DT);
+    const action = control(cat, course, speed);
+    if (recorder) record(recorder, cat, course, speed, action, time);
+    step(cat, course, speed, action, DT);
     time += DT;
-    if (cat.s > course[course.length - 1].x + 400) break;
   }
   recorder?.flushAll();
-  return { metres: Math.round(cat.s / PX_PER_M), dead: cat.dead, by: cat.deadBy?.type, time };
+  return { metres: Math.round(cat.s), dead: cat.dead, by: cat.deadBy ? (cat.deadBy.kind === 'gap' ? 'gap' : cat.deadBy.lanes.map((c) => c || '-').join('/')) : null, time };
 }
 
 export function clone(memory) {
-  return (cat, course, speed) => {
-    const { action } = memory.decide(features(cat, course, speed));
-    return { jump: action === 'jump', duck: action === 'duck' };
-  };
+  return (cat, course, speed) => memory.decide(features(cat, course, speed), (a) => possible(cat, a)).action;
 }
 
 export function teachAndRun(teacherFn, runSeed = 7) {
@@ -53,56 +36,54 @@ export function teachAndRun(teacherFn, runSeed = 7) {
   return { taughtOk: !taught.dead, memories: memory.size, skills: memory.skills, run };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  console.log('perfect teacher on teach course:', play(teachCourse(), teacher(0)));
-  console.log('perfect teacher on a run course:', play(runCourse(7), teacher(0), { speedAt: runSpeed }));
-  for (const [name, t] of [['good teacher', teacher(0)], ['slightly sloppy', teacher(0.08, 3)], ['very sloppy', teacher(0.25, 5)]]) {
-    const results = [7, 8, 9, 10, 11].map((s) => teachAndRun(t, s).run);
-    console.log(name, 'clone runs (m):', results.map((r) => `${r.metres}${r.dead ? ' x ' + r.by : ' ✓'}`).join(', '));
-  }
-  const blank = play(runCourse(7), clone(new Memory()), { speedAt: runSpeed });
-  console.log('untaught cat:', blank);
-}
-
 // The full game loop: the cat runs alone; when it crashes, time rewinds 2 s and the teacher
 // shows it that stretch (recorded as a lesson); then the cat carries on alone.
-export function runWithRescues(teacherFn, seed, maxRescues = 3) {
+export function runWithRescues(teacherFn, seed, maxRescues = 3, { day = 1 } = {}) {
   const memory = new Memory();
   const rec = new Recorder(memory);
   play(teachCourse(), teacherFn, { recorder: rec });
-  const course = runCourse(seed);
+  const course = runCourse(seed, { day });
+  const end = courseEnd(course);
   const cat = newCat();
   const snaps = [];
-  let time = 0, rescues = 0, frames = 0;
+  let time = 0, rescues = 0;
   const brain = clone(memory);
-  while (time < 120) {
+  while (time < 150 && cat.s < end) {
     snaps.push({ ...cat, time }); if (snaps.length > 180) snaps.shift();
     const speed = runSpeed(time);
     step(cat, course, speed, brain(cat, course, speed), DT);
-    time += DT; frames++;
-    if (cat.s > course[course.length - 1].x + 400) break;
+    time += DT;
     if (!cat.dead) continue;
     if (rescues === maxRescues) break;
     rescues++;
     const failAt = cat.deadBy;
     const back = snaps[Math.max(0, snaps.length - 120)];
     Object.assign(cat, back, { dead: false, deadBy: null }); time = back.time; snaps.length = 0;
-    while (cat.s + CAT_X < failAt.x + SHAPES[failAt.type].w + 60) {
+    while (cat.s - CAT_LEN / 2 < rowEnd(failAt) + 2) {
       const sp = runSpeed(time);
-      const input = teacherFn(cat, course, sp);
-      if (cat.y === 0) rec.frame(features(cat, course, sp), input.jump ? 'jump' : input.duck ? 'duck' : 'run', time);
-      step(cat, course, sp, input, DT); time += DT;
+      const action = teacherFn(cat, course, sp);
+      record(rec, cat, course, sp, action, time);
+      step(cat, course, sp, action, DT); time += DT;
       if (cat.dead) break;
     }
     rec.flushAll();
     if (cat.dead) break;
   }
-  return { metres: Math.round(cat.s / PX_PER_M), rescues, finished: !cat.dead };
+  return { metres: Math.round(cat.s), rescues, finished: !cat.dead && cat.s >= end };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  for (const [name, t] of [['good teacher', teacher(0)], ['slightly sloppy', teacher(0.08, 3)]]) {
-    const r = [7, 8, 9, 10, 11, 12, 13, 14].map((s) => runWithRescues(t, s));
+  console.log('perfect teacher on teach course:', play(teachCourse(), teacher(0)));
+  for (const s of [7, 8, 9]) console.log(`perfect teacher on run course ${s}:`, play(runCourse(s), teacher(0), { speedAt: runSpeed }), 'day 2:', play(runCourse(s, { day: 2 }), teacher(0), { speedAt: runSpeed }).dead ? 'DIED' : 'ok');
+  for (const [name, t] of [['good teacher', () => teacher(0)], ['jumper', () => teacher(0, 1, { prefersJumping: true })], ['slightly sloppy', () => teacher(0.08, 3)], ['very sloppy', () => teacher(0.25, 5)]]) {
+    const results = [7, 8, 9, 10, 11].map((s) => teachAndRun(t(), s));
+    console.log(name, `(skills ${JSON.stringify(results[0].skills)}, ${results[0].memories} memories) clone runs (m):`, results.map((r) => `${r.run.metres}${r.run.dead ? ' x ' + r.run.by : ' ✓'}`).join(', '));
+  }
+  console.log('untaught cat:', [7, 8, 9, 10, 11].map((s) => play(runCourse(s), clone(new Memory()), { speedAt: runSpeed }).metres).join(', '));
+  for (const [name, t] of [['good teacher', () => teacher(0)], ['slightly sloppy', () => teacher(0.08, 3)]]) {
+    const r = [7, 8, 9, 10, 11, 12, 13, 14].map((s) => runWithRescues(t(), s));
     console.log(name, 'with up to 3 rescues:', r.map((x) => `${x.metres}m/${x.rescues}r${x.finished ? '✓' : ''}`).join('  '));
+    const r2 = [7, 8, 9, 10, 11, 12, 13, 14].map((s) => runWithRescues(t(), s, 3, { day: 2 }));
+    console.log(name, 'day 2 (squeezes from the start):', r2.map((x) => `${x.metres}m/${x.rescues}r${x.finished ? '✓' : ''}`).join('  '));
   }
 }
