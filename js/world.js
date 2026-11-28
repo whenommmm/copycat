@@ -12,12 +12,18 @@ export const JUMP_V = 10.3;                // about 0.62 s in the air, about 1.6
 export const SWITCH_TIME = 0.14;           // seconds to hop to the next lane
 
 // What's on the track. Each row sits across all three lanes:
-//   { s, kind: 'blocks', lanes: [null | 'low' | 'tall', x3] }   low: jump it or dodge it; tall: dodge it
-//   { s, kind: 'gap' }                                           a hole across the road: jump it
+//   { s, kind: 'blocks', lanes: [null | 'low' | 'tall' | 'hole', x3] }
+//        low: jump it or dodge it; tall: dodge it; hole (from day 3): a hole in one lane, jump or dodge
+//   { s, kind: 'gap' }   a hole across the whole road: jump it
 export const BLOCK = { low: { h: 0.75, w: 1.5 }, tall: { h: 2.4, w: 1.5 } };
 export const BLOCK_D = 0.9;                // block depth along the track
 export const GAP_LEN = 3.0;
-export const rowEnd = (r) => r.s + (r.kind === 'gap' ? GAP_LEN : BLOCK_D);
+export const HOLE_LEN = 2.6;
+export const rowEnd = (r) => r.s + (r.kind === 'gap' ? GAP_LEN : r.lanes.includes('hole') ? HOLE_LEN : BLOCK_D);
+
+// Fish: optional, worth points. Ground fish sit in a lane between rows; high fish float over low
+// blocks, so only a cat that jumps the block (rather than dodging it) gets them.
+export const FISH_LOW = 0.45, FISH_HIGH = 1.55;
 
 export const ACTIONS = ['run', 'left', 'right', 'jump'];
 
@@ -58,9 +64,13 @@ export function step(cat, course, speed, action, dt) {
       if (cat.y === 0 && cat.s - 0.2 >= r.s && cat.s + 0.2 <= r.s + GAP_LEN) { cat.dead = true; cat.deadBy = r; }
       continue;
     }
-    if (!(front > r.s && back < r.s + BLOCK_D)) continue;
     r.lanes.forEach((type, l) => {
       if (!type || cat.dead) return;
+      if (type === 'hole') {
+        if (cat.y === 0 && cat.s - 0.2 >= r.s && cat.s + 0.2 <= r.s + HOLE_LEN && Math.abs(cat.x - laneX(l)) < 0.75) { cat.dead = true; cat.deadBy = r; }
+        return;
+      }
+      if (!(front > r.s && back < r.s + BLOCK_D)) return;
       const b = BLOCK[type];
       if (Math.abs(cat.x - laneX(l)) < CAT_HALF_W + b.w / 2 && cat.y < b.h) { cat.dead = true; cat.deadBy = r; }
     });
@@ -82,28 +92,81 @@ export function rowsAhead(cat, course, n = 2) {
 // What the cat "sees", relative to the lane it is in (or hopping to): whether it's in the air, and
 // for each of the next two rows: time until it gets there (so a lesson taught at one speed still
 // works at another), what is in its own lane (low block, tall block or hole), and how blocked the
-// lanes to its left and right are (0 open, 0.5 a low block, 1 a tall block, a hole or no road).
+// lanes to its left and right are (0 open, 0.5 something it could jump, 1 a tall block, a hole
+// across the road or no road). Then how close the nearest fish is in its own lane, and to its left
+// and right (0 none in sight, 1 right in front of it).
+// It pays attention to whatever is closest: a row that's still far away counts for little (so it
+// can think about fish), and fish count for little when a row is about to arrive.
+const urgency = (t) => Math.max(0, Math.min(1, (1.3 - t) / 0.8));
 export const HORIZON = 1.6; // seconds ahead it pays attention to
-export function features(cat, course, speed) {
+export const FISH_HORIZON = 1.2;
+export function features(cat, course, speed, fish = null, taken = null) {
   const front = cat.s + CAT_LEN / 2;
   const ahead = rowsAhead(cat, course, 2);
   const lane = cat.lane;
   const f = [cat.y > 0 ? 1 : 0];
+  let attention = 0; // how close the next row is (1: about to arrive)
   for (let i = 0; i < 2; i++) {
     const r = ahead[i];
     const t = r ? (r.s - front) / speed : HORIZON;
     const visible = r && t < HORIZON;
     const own = visible ? (r.kind === 'gap' ? 'gap' : r.lanes[lane]) : null;
-    f.push(visible ? Math.max(-0.5, t) : HORIZON, own === 'low' ? 1 : 0, own === 'tall' ? 1 : 0, own === 'gap' ? 1 : 0);
+    const u = visible ? urgency(t) : 0;
+    if (i === 0) attention = u;
+    f.push(visible ? Math.max(-0.5, t) : HORIZON, own === 'low' ? u : 0, own === 'tall' ? u : 0, own === 'gap' || own === 'hole' ? u : 0);
     for (const d of [-1, 1]) {
       const l = lane + d;
       if (l < 0 || l >= LANES) f.push(1);
       else if (!visible) f.push(0);
-      else if (r.kind === 'gap') f.push(1);
-      else f.push(r.lanes[l] === 'low' ? 0.5 : r.lanes[l] === 'tall' ? 1 : 0);
+      else if (r.kind === 'gap') f.push(u);
+      else f.push((r.lanes[l] === 'low' || r.lanes[l] === 'hole' ? 0.5 : r.lanes[l] === 'tall' ? 1 : 0) * u);
     }
   }
-  return f; // [air, t1, ownLow, ownTall, ownGap, left, right, t2, ownLow2, ownTall2, ownGap2, left2, right2]
+  const near = [0, 0, 0]; // fish: own lane, left, right
+  if (fish) {
+    for (const p of fish) {
+      if (p.s < front - 0.3) continue;
+      const t = (p.s - front) / speed;
+      if (t > FISH_HORIZON) break; // fish are sorted by s
+      if (taken && taken.has(p.id)) continue;
+      const k = [1, 0, 2][p.lane - lane + 1];
+      if (k !== undefined) near[k] = Math.max(near[k], 1 - Math.max(0, t) / FISH_HORIZON);
+    }
+  }
+  f.push(...near.map((v) => v * (1 - 0.7 * attention)));
+  return f; // [air, t1, ownLow, ownTall, ownGap, left, right, t2, ownLow2, ownTall2, ownGap2, left2, right2, fishOwn, fishLeft, fishRight]
+}
+
+// Fish the cat is touching right now (not already taken).
+export function catchFish(cat, fish, taken) {
+  const got = [];
+  for (const p of fish) {
+    if (p.s < cat.s - 1) continue;
+    if (p.s > cat.s + 1) break;
+    if (taken.has(p.id)) continue;
+    if (Math.abs(p.s - cat.s) < 0.6 && Math.abs(laneX(p.lane) - cat.x) < 0.7 && p.h > cat.y - 0.2 && p.h < cat.y + 1.0) got.push(p);
+  }
+  return got;
+}
+
+// Where the fish go on a course: a line of three in one lane in some of the spaces between rows,
+// and sometimes one floating over a low block.
+export function makeFish(course, seed) {
+  const rnd = seededRandom(seed * 7 + 3);
+  const fish = [];
+  let id = 0;
+  for (let i = 0; i < course.length; i++) {
+    const r = course[i];
+    if (r.kind === 'blocks') r.lanes.forEach((c, l) => { if (c === 'low' && rnd() < 0.5) fish.push({ id: id++, s: r.s + BLOCK_D / 2, lane: l, h: FISH_HIGH }); });
+    const next = course[i + 1];
+    if (!next) break;
+    const a = rowEnd(r), b = next.s;
+    if (b - a > 6 && rnd() < 0.65) {
+      const lane = Math.floor(rnd() * 3), mid = (a + b) / 2;
+      for (const ds of [-1.3, 0, 1.3]) fish.push({ id: id++, s: mid + ds, lane, h: FISH_LOW });
+    }
+  }
+  return fish.sort((p, q) => p.s - q.s);
 }
 export const T1 = 1; // index of t1 in the features
 
@@ -141,7 +204,8 @@ export function runSpeed(seconds) {
 }
 // It gets harder as it goes: close rows after 20 s, and squeeze walls (two tall blocks and one
 // low one, so the only way through is to jump in the right lane; never in the lesson) after 40 s,
-// or from the start once you've played on an earlier day.
+// or from the start once you've played on an earlier day. From day 3, holes in one lane (also
+// never in the lesson).
 export function runCourse(seed, { count = 42, day = 1 } = {}) { // about a minute
   const rnd = seededRandom(seed);
   const rows = [];
@@ -151,7 +215,12 @@ export function runCourse(seed, { count = 42, day = 1 } = {}) { // about a minut
     const squeezeOk = day >= 2 || t > 40;
     const r = rnd();
     let row;
-    if (squeezeOk && r < 0.16) {
+    if (day >= 3 && rnd() < 0.15) { // holes in one or two lanes
+      const lanes = [_, _, _];
+      const a = Math.floor(rnd() * 3); lanes[a] = 'hole';
+      if (rnd() < 0.4) lanes[(a + 1 + Math.floor(rnd() * 2)) % 3] = 'hole';
+      row = { s, kind: 'blocks', lanes, id };
+    } else if (squeezeOk && r < 0.16) {
       const lanes = [T, T, T]; lanes[Math.floor(rnd() * 3)] = L;
       row = { s, kind: 'blocks', lanes, id };
     } else if (r < 0.34) { // one block

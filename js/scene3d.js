@@ -2,7 +2,8 @@
 // blocks, nothing else. The camera follows just behind the cat as it runs into the screen.
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { LANES, LANE_W, laneX, BLOCK, BLOCK_D, GAP_LEN, courseEnd } from './world.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { LANES, LANE_W, laneX, BLOCK, BLOCK_D, GAP_LEN, HOLE_LEN, courseEnd } from './world.js';
 
 const BG = 0xeaeaea, FOG = 0xc5c5c6, ROAD = 0xffffff, ROAD_SIDE = 0xb9b9bb, INK = 0x141414, TEAL = 0x3e8c9a;
 const ROAD_W = LANES * LANE_W + 0.9;
@@ -41,13 +42,21 @@ export class View3D {
       teal: new THREE.MeshStandardMaterial({ color: TEAL, roughness: 0.4 }),
       ring: new THREE.MeshBasicMaterial({ color: TEAL, transparent: true, opacity: 0.0, depthWrite: false }),
       puff: new THREE.MeshBasicMaterial({ color: 0xd5d5d8 }),
+      fish: new THREE.MeshStandardMaterial({ color: 0x2fb3c4, emissive: 0x2fb3c4, emissiveIntensity: 0.55, roughness: 0.3 }),
+      spark: new THREE.MeshBasicMaterial({ color: TEAL }),
     };
     this.geo = {
       low: new THREE.BoxGeometry(BLOCK.low.w, BLOCK.low.h, BLOCK_D),
       tall: new THREE.BoxGeometry(BLOCK.tall.w, BLOCK.tall.h, BLOCK_D),
       dash: new THREE.PlaneGeometry(0.07, 1.4).rotateX(-Math.PI / 2),
       puff: new THREE.BoxGeometry(0.09, 0.09, 0.09),
+      // a little low-poly fish, side on to the camera: a squashed body and a tail fin
+      fish: mergeGeometries([
+        new THREE.SphereGeometry(0.3, 8, 6).scale(1.35, 0.8, 0.45),
+        new THREE.ConeGeometry(0.22, 0.32, 4).rotateZ(Math.PI / 2).translate(0.5, 0, 0),
+      ].map((g) => g.toNonIndexed())),
     };
+    this.fishMeshes = new Map();
 
     this.world = new THREE.Group();
     this.scene.add(this.world);
@@ -123,26 +132,27 @@ export class View3D {
   }
 
   // Build the meshes for a course. finish: draw the finish line.
-  setCourse(course, { finish = false } = {}) {
-    for (const c of [...this.world.children]) { this.world.remove(c); if (c.isInstancedMesh) c.dispose(); }
+  setCourse(course, { finish = false, fish = [] } = {}) {
+    for (const c of [...this.world.children]) { this.world.remove(c); if (c.isInstancedMesh) c.dispose(); if (c.userData.ownGeometry) c.geometry.dispose(); }
     const end = courseEnd(course);
-    // road pieces between the holes
+    // the road: one strip per lane plus a kerb each side, broken where there are holes
     const holes = course.filter((r) => r.kind === 'gap').map((r) => [r.s, r.s + GAP_LEN]);
-    let a = -60;
-    const pieces = [];
-    for (const [h0, h1] of holes) { pieces.push([a, h0]); a = h1; }
-    pieces.push([a, end + 160]);
-    for (const [p0, p1] of pieces) {
-      const m = new THREE.Mesh(new THREE.BoxGeometry(ROAD_W, 0.6, p1 - p0), this.mat.road);
-      m.position.set(0, -0.3, -(p0 + p1) / 2);
-      m.receiveShadow = true;
-      this.world.add(m);
-    }
+    const laneHoles = [0, 1, 2].map((l) => course.filter((r) => r.kind === 'blocks' && r.lanes[l] === 'hole').map((r) => [r.s, r.s + HOLE_LEN]));
+    const strip = (x, w, cuts) => {
+      let a = -60;
+      for (const [h0, h1] of [...cuts].sort((p, q) => p[0] - q[0])) { this.addRoad(x, w, a, h0); a = h1; }
+      this.addRoad(x, w, a, end + 160);
+    };
+    const kerb = (ROAD_W - LANES * LANE_W) / 2;
+    for (let l = 0; l < LANES; l++) strip(laneX(l), LANE_W, [...holes, ...laneHoles[l]]);
+    strip(-ROAD_W / 2 + kerb / 2, kerb, holes);
+    strip(ROAD_W / 2 - kerb / 2, kerb, holes);
     // lane markings, so you can feel the speed
+    const inHole = (cuts, s) => cuts.some(([h0, h1]) => s + 0.7 > h0 && s - 0.7 < h1);
     const dashes = [];
     for (let s = -60; s < end + 160; s += 4) {
-      if (holes.some(([h0, h1]) => s + 0.7 > h0 && s - 0.7 < h1)) continue;
-      for (const l of [0.5, 1.5]) dashes.push([laneX(l), s]);
+      if (inHole(holes, s)) continue;
+      for (const l of [0, 1]) if (!inHole(laneHoles[l], s) && !inHole(laneHoles[l + 1], s)) dashes.push([laneX(l + 0.5), s]);
     }
     const inst = new THREE.InstancedMesh(this.geo.dash, this.mat.dash, dashes.length);
     const mtx = new THREE.Matrix4();
@@ -152,7 +162,7 @@ export class View3D {
     for (const r of course) {
       if (r.kind !== 'blocks') continue;
       r.lanes.forEach((type, l) => {
-        if (!type) return;
+        if (!type || type === 'hole') return; // holes are cut out of the road instead
         const m = new THREE.Mesh(this.geo[type], this.mat.block);
         m.position.set(laneX(l), BLOCK[type].h / 2, -(r.s + BLOCK_D / 2));
         m.castShadow = true; m.receiveShadow = true;
@@ -161,14 +171,44 @@ export class View3D {
     }
     if (finish) {
       const z = -end;
-      const strip = new THREE.Mesh(new THREE.PlaneGeometry(ROAD_W, 0.8).rotateX(-Math.PI / 2), this.mat.teal);
-      strip.position.set(0, 0.006, z);
+      const line = new THREE.Mesh(new THREE.PlaneGeometry(ROAD_W, 0.8).rotateX(-Math.PI / 2), this.mat.teal);
+      line.position.set(0, 0.006, z);
       const postGeo = new THREE.BoxGeometry(0.18, 3.2, 0.18);
       const p1 = new THREE.Mesh(postGeo, this.mat.block); p1.position.set(-ROAD_W / 2 + 0.1, 1.6, z);
       const p2 = p1.clone(); p2.position.x = ROAD_W / 2 - 0.1;
       const bar = new THREE.Mesh(new THREE.BoxGeometry(ROAD_W, 0.4, 0.18), this.mat.teal); bar.position.set(0, 3.1, z);
       for (const m of [p1, p2, bar]) m.castShadow = true;
-      this.world.add(strip, p1, p2, bar);
+      this.world.add(line, p1, p2, bar);
+    }
+    // fish
+    this.fishMeshes = new Map();
+    for (const p of fish) {
+      const m = new THREE.Mesh(this.geo.fish, this.mat.fish);
+      m.position.set(laneX(p.lane), p.h, -p.s);
+      m.castShadow = true;
+      m.userData.fish = p;
+      this.world.add(m);
+      this.fishMeshes.set(p.id, m);
+    }
+  }
+
+  addRoad(x, w, s0, s1) {
+    if (s1 - s0 < 0.01) return;
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, 0.6, s1 - s0), this.mat.road);
+    m.position.set(x, -0.3, -(s0 + s1) / 2);
+    m.receiveShadow = true;
+    m.userData.ownGeometry = true;
+    this.world.add(m);
+  }
+
+  // A burst of teal where the cat caught a fish.
+  catchFx(p) {
+    for (let i = 0; i < 9; i++) {
+      const m = new THREE.Mesh(this.geo.puff, this.mat.spark);
+      m.position.set(laneX(p.lane), p.h, 0);
+      this.scene.add(m);
+      const a = Math.random() * Math.PI * 2;
+      this.puffs.push({ m, vx: Math.cos(a) * 2, vy: 1.5 + Math.random() * 2, vz: Math.sin(a) * 2 + 2, life: 0.45 });
     }
   }
 
@@ -204,6 +244,17 @@ export class View3D {
       this.mixer.update(dt);
     }
     this.lastY = view.y;
+
+    // fish bob and turn; caught ones are gone
+    const now = performance.now() / 1000;
+    for (const [id, m] of this.fishMeshes) {
+      const caught = o.taken && o.taken.has(id);
+      m.visible = !caught;
+      if (caught) continue;
+      const p = m.userData.fish;
+      m.position.y = p.h + Math.sin(now * 4 + id) * 0.06;
+      m.rotation.y = now * 2.2 + id;
+    }
 
     // thinking ring
     const target = o.thinking ? 0.7 : 0;

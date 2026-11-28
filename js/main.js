@@ -1,6 +1,6 @@
 // Copycat: the browser game (input, phases, the HUD and saving).
 // The rules live in world.js, the cat's memory in brain.js and the 3D view in scene3d.js.
-import { newCat, step, features, possible, teachCourse, runCourse, runSpeed, courseEnd, rowEnd, CAT_LEN, TEACH_SPEED } from './world.js';
+import { newCat, step, features, possible, catchFish, makeFish, teachCourse, runCourse, runSpeed, courseEnd, rowEnd, CAT_LEN, TEACH_SPEED } from './world.js';
 import { Memory, Recorder } from './brain.js';
 import { teacher } from './teacher.js';
 import { View3D } from './scene3d.js';
@@ -29,7 +29,9 @@ const FONT = '"Helvetica Neue", Helvetica, Arial, sans-serif';
 
 // ---------- saved progress ----------
 const KEY = 'copycat/v2';
-const today = () => new Date().toISOString().slice(0, 10);
+const pad = (n) => String(n).padStart(2, '0');
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+const params = new URLSearchParams(location.search);
 const daysBetween = (a, b) => Math.round((new Date(b) - new Date(a)) / 86400000);
 function load() {
   try { const raw = localStorage.getItem(KEY); if (raw) return JSON.parse(raw); } catch (e) { /* storage blocked */ }
@@ -43,8 +45,9 @@ if (saved && saved.lastDay) {
   const away = daysBetween(saved.lastDay, today());
   if (away === 1) streak += 1; else if (away > 1) streak = 1;
 }
-const dayNumber = daysBetween(stats.firstDay || today(), today()) + 1;
-if (!saved || saved.bestDay !== today()) { stats.bestToday = 0; stats.starsToday = 0; }
+// Which of your days this is (day 2 brings squeeze walls, day 3 holes). ?day=3 previews a later day.
+const dayNumber = Number(params.get('day')) || daysBetween(stats.firstDay || today(), today()) + 1;
+if (!saved || saved.bestDay !== today()) { stats.bestToday = 0; stats.starsToday = 0; stats.fishToday = 0; }
 function persist() {
   try { localStorage.setItem(KEY, JSON.stringify({ memory, stats, streak, lastDay: today(), bestDay: today() })); } catch (e) { /* ignore */ }
 }
@@ -70,14 +73,20 @@ function sfx(kind) {
   if (kind === 'rewind') tone(900, 200, 0.6, 0.1, 'sawtooth');
   if (kind === 'learned') { tone(660, 660, 0.1, 0.12, 'triangle'); tone(990, 990, 0.16, 0.12, 'triangle', 0.1); }
   if (kind === 'tick') tone(800, 600, 0.04, 0.05, 'square');
+  if (kind === 'fish') { tone(1100, 1500, 0.06, 0.07, 'sine'); tone(1500, 1500, 0.07, 0.05, 'sine', 0.05); }
 }
 
 // ---------- state ----------
 const DT = 1 / 60;
 // Test hook: ?autopilot lets a scripted teacher play the teaching parts (used by automated browser checks).
-const autopilot = new URLSearchParams(location.search).has('autopilot') ? teacher(0) : null;
+const autopilot = params.has('autopilot') ? teacher(0, 1, { greedy: params.has('greedy') }) : null;
 let phase = 'title'; // title | teach | toWatch | watch | crashed | rewind | rescue | end | confirmForget
 let course = teachCourse();
+let fish = makeFish(course, 1);
+// Fish caught on this course, in order (so a rewind can put them back). byCat: caught by the cat on
+// its own; only those count toward your score.
+const caught = { list: [], set: new Set() };
+let crashes = [];        // where the cat crashed on this run (for the share card)
 let cat = newCat();
 let time = 0;            // seconds into the current course
 let recorder = null;
@@ -88,26 +97,35 @@ let rescueStartSize = 0;
 let phaseTimer = 0;
 let rewindFrom = null, rewindTo = null;
 let thought = null;      // { action, life } shown above the cat when it uses a memory
-const flash = { jump: 0, dodge: 0 };
+const flash = { jump: 0, dodge: 0, fish: 0 };
 let banner = null;       // { text, life }
 let lessonsThisRun = 0;
 let lastRun = null;
 let runOver = false;
 let acc = 0;
-view3d.setCourse(course);
+view3d.setCourse(course, { fish });
 
 const speedNow = () => (phase === 'teach' || (phase === 'rewind' && rewindTo && rewindTo.teach) ? TEACH_SPEED : runSpeed(time));
 const metres = () => Math.max(0, Math.round(cat.s));
 
+const fishByCat = () => caught.list.filter((c) => c.byCat).length;
+const fishByYou = () => caught.list.length - fishByCat();
+function resetCaught(n = 0) {
+  caught.list.length = n;
+  caught.set = new Set(caught.list.map((c) => c.id));
+}
+
 function snapshot() {
-  snaps.push({ cat: { ...cat }, time, size: memory.size });
+  snaps.push({ cat: { ...cat }, time, size: memory.size, caughtLen: caught.list.length });
   if (snaps.length > 240) snaps.shift();
 }
 
 function startTeach(fresh) {
   if (fresh) memory = new Memory();
   course = teachCourse();
-  view3d.setCourse(course);
+  fish = makeFish(course, 1);
+  resetCaught();
+  view3d.setCourse(course, { fish });
   cat = newCat(); time = 0; snaps = [];
   recorder = new Recorder(memory);
   phase = 'teach';
@@ -116,7 +134,9 @@ function startTeach(fresh) {
 
 function startWatch() {
   course = runCourse(daySeed, { day: dayNumber });
-  view3d.setCourse(course, { finish: true });
+  fish = makeFish(course, daySeed % 100000);
+  resetCaught(); crashes = [];
+  view3d.setCourse(course, { finish: true, fish });
   cat = newCat(); time = 0; snaps = [];
   rescuesLeft = 3; lessonsThisRun = 0; recorder = null;
   phase = 'watch';
@@ -127,8 +147,12 @@ function finishRun(finished = false) {
   stats.runs++;
   const m = metres();
   const stars = finished ? (lessonsThisRun === 0 ? 3 : lessonsThisRun === 1 ? 2 : 1) : 0;
-  lastRun = { metres: m, lessons: lessonsThisRun, newBest: m > stats.best, finished, stars };
+  const f = fishByCat();
+  lastRun = { metres: m, lessons: lessonsThisRun, newBest: m > stats.best, finished, stars, fish: f, fishTotal: fish.length, newFishBest: f > (stats.fishToday || 0) && f > 0, crashes: crashes.slice(), end: courseEnd(course) };
   if (finished) stats.starsToday = Math.max(stats.starsToday || 0, stars);
+  stats.fishToday = Math.max(stats.fishToday || 0, f);
+  stats.fishBest = Math.max(stats.fishBest || 0, f);
+  shareMsg = null;
   stats.best = Math.max(stats.best, m);
   stats.bestToday = Math.max(stats.bestToday || 0, m);
   persist();
@@ -160,6 +184,7 @@ function press(id) {
   if (id === 'forgetYes') { memory = new Memory(); stats.best = 0; stats.bestToday = 0; persist(); startTeach(true); }
   if (id === 'forgetNo') phase = 'title';
   if (id === 'mute') muted = !muted;
+  if (id === 'share') share();
 }
 
 const controlling = () => phase === 'teach' || phase === 'rescue';
@@ -201,12 +226,12 @@ function physicsStep() {
   const speed = speedNow();
   let action;
   if (controlling()) {
-    action = autopilot ? autopilot(cat, course, speed) : takeInput(cat);
+    action = autopilot ? autopilot(cat, course, speed, fish, caught.set) : takeInput(cat);
     if (!possible(cat, action)) action = 'run';
-    recorder.frame(features(cat, course, speed), action, time);
+    recorder.frame(features(cat, course, speed, fish, caught.set), action, time);
     if (action === 'jump') sfx('jump'); else if (action !== 'run') sfx('hop');
   } else {
-    const d = memory.decide(features(cat, course, speed), (a) => possible(cat, a));
+    const d = memory.decide(features(cat, course, speed, fish, caught.set), (a) => possible(cat, a));
     action = d.action;
     if (action !== 'run' && possible(cat, action)) {
       thought = { action, life: 0.6 };
@@ -219,6 +244,10 @@ function physicsStep() {
   step(cat, course, speed, action, DT);
   time += DT;
   if (wasInAir && cat.y === 0) landed = true;
+  if (!cat.dead) for (const p of catchFish(cat, fish, caught.set)) {
+    caught.list.push({ id: p.id, byCat: phase === 'watch' }); caught.set.add(p.id);
+    flash.fish = 0.35; sfx('fish'); view3d.catchFx(p);
+  }
 }
 
 function onCrash() {
@@ -231,13 +260,14 @@ function onCrash() {
     return;
   }
   if (phase === 'rescue') { beginRewind(120, false, true); return; }
+  crashes.push(cat.s);
   runOver = rescuesLeft === 0;
   if (!runOver) rescuesLeft--;
   phase = 'crashed'; phaseTimer = runOver ? 1.3 : 1.1;
 }
 
 function beginRewind(frames, teach, retryRescue = false) {
-  const target = snaps[Math.max(0, snaps.length - frames)] || { cat: newCat(), time: 0, size: memory.size };
+  const target = snaps[Math.max(0, snaps.length - frames)] || { cat: newCat(), time: 0, size: memory.size, caughtLen: 0 };
   rewindFrom = { cat: { ...cat }, time };
   rewindTo = { ...target, teach, retryRescue };
   phase = 'rewind'; phaseTimer = 0.7;
@@ -249,6 +279,7 @@ function endRewind() {
   time = rewindTo.time;
   snaps = [];
   queue.length = 0;
+  resetCaught(rewindTo.caughtLen); // fish caught after the rewind point come back
   if (rewindTo.teach) {
     memory.forgetSince(rewindTo.size); recorder.discard();
     phase = 'teach';
@@ -266,7 +297,8 @@ function update(dt) {
   phaseTimer -= dt;
   if (banner) { banner.life -= dt; if (banner.life <= 0) banner = null; }
   if (thought) { thought.life -= dt; if (thought.life <= 0) thought = null; }
-  flash.jump = Math.max(0, flash.jump - dt); flash.dodge = Math.max(0, flash.dodge - dt);
+  flash.jump = Math.max(0, flash.jump - dt); flash.dodge = Math.max(0, flash.dodge - dt); flash.fish = Math.max(0, flash.fish - dt);
+  if (shareMsg) { shareMsg.life -= dt; if (shareMsg.life <= 0) shareMsg = null; }
 
   if (phase === 'teach' || phase === 'watch' || phase === 'rescue') {
     acc += dt;
@@ -332,8 +364,8 @@ const catScreen = (c, up = 1.4) => { const p = view3d.project(c.x, c.y + up, 0);
 function drawThought(c) {
   if (!thought) return;
   const a = Math.min(1, thought.life * 4);
-  const p = catScreen(c, 1.5);
-  const x = p.x + 30, y = p.y - 20;
+  const p = catScreen(c, 1.0);
+  const x = p.x + 44, y = p.y - 16;
   ctx.save(); ctx.globalAlpha = a;
   ctx.shadowColor = 'rgba(0,0,0,0.15)'; ctx.shadowBlur = 8;
   ctx.fillStyle = '#ffffff';
@@ -346,7 +378,28 @@ function drawThought(c) {
   ctx.restore();
 }
 
+function fishIcon(x, y, s, color = TEAL) {
+  ctx.fillStyle = color;
+  ctx.beginPath(); ctx.ellipse(x, y, s, s * 0.58, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(x + s * 0.8, y); ctx.lineTo(x + s * 1.6, y - s * 0.6); ctx.lineTo(x + s * 1.6, y + s * 0.6); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(x - s * 0.45, y - s * 0.1, s * 0.16, 0, Math.PI * 2); ctx.fill();
+}
+function fishCounter(n, y, label) {
+  const pop = 1 + flash.fish * 1.2;
+  ctx.save(); ctx.translate(W / 2 - 22, y); ctx.scale(pop, pop); fishIcon(0, 0, 8); ctx.restore();
+  text(`${n}`, W / 2 - 4, y + 1, 18, INK, 'left');
+  if (label) text(label, W / 2 + 24, y + 1, 12, SUB, 'left', '600');
+}
+
+function pill(x, y, w, h) { ctx.fillStyle = 'rgba(255,255,255,0.72)'; roundRect(x, y, w, h, h / 2); ctx.fill(); }
 function drawHUD() {
+  // light pills behind the HUD, so it stays readable when a black block passes behind it
+  if (phase !== 'toWatch') {
+    if (controlling()) pill(14, 16, 150, 34);
+    else if (phase === 'watch' || phase === 'crashed' || phase === 'rewind') pill(14, 16, 168, 64);
+    pill(W / 2 - 112, 12, 224, phase === 'teach' ? 70 : 78);
+    pill(W - 166, 14, 152, 56);
+  }
   // top-left: who is in control
   if (controlling()) {
     const on = Math.floor(performance.now() / 400) % 2 === 0;
@@ -364,11 +417,13 @@ function drawHUD() {
     const u = Math.min(1, cat.s / courseEnd(course));
     ctx.fillStyle = 'rgba(21,21,21,0.12)'; roundRect(W / 2 - 100, 52, 200, 5, 2.5); ctx.fill();
     ctx.fillStyle = TEAL; roundRect(W / 2 - 100, 52, Math.max(5, 200 * u), 5, 2.5); ctx.fill();
+    fishCounter(fishByCat(), 76, phase === 'rescue' ? 'its own' : '');
   } else if (phase === 'teach') {
     const u = Math.min(1, cat.s / courseEnd(course));
     text('LESSON', W / 2, 30, 14, SUB, 'center', '700');
     ctx.fillStyle = 'rgba(21,21,21,0.12)'; roundRect(W / 2 - 100, 44, 200, 5, 2.5); ctx.fill();
     ctx.fillStyle = RED; roundRect(W / 2 - 100, 44, Math.max(5, 200 * u), 5, 2.5); ctx.fill();
+    fishCounter(fishByYou(), 68, 'yours');
   }
   // top-right: what it has learned
   const sk = memory.skills;
@@ -411,46 +466,104 @@ function drawTitle() {
   text('COPYCAT', W / 2, cy - 150, 72, INK, 'center', '900');
   text('You teach. It runs.', W / 2, cy - 92, 24, TEAL, 'center', '700');
   if (memory.size === 0) {
-    text('Show the cat how to run. Then it tries alone,', W / 2, cy - 36, 18, INK, 'center', '500');
-    text('copying what you did in moments like this.', W / 2, cy - 10, 18, INK, 'center', '500');
-    arrow(W / 2 - 150, cy + 50, 'left', INK, 12); arrow(W / 2 - 122, cy + 50, 'right', INK, 12);
-    text('change lanes', W / 2 - 100, cy + 51, 18, INK, 'left', '700');
-    arrow(W / 2 + 52, cy + 50, 'up', INK, 12); text('jump', W / 2 + 72, cy + 51, 18, INK, 'left', '700');
-    text('A / D or arrow keys  ·  Space to jump  ·  or swipe', W / 2, cy + 88, 14, SUB, 'center', '600');
-    text('TAP TO START', W / 2, cy + 150, 24, TEAL);
+    text('Show the cat how to run. Then it tries alone,', W / 2, cy - 44, 18, INK, 'center', '500');
+    text('copying what you did in moments like this.', W / 2, cy - 18, 18, INK, 'center', '500');
+    const hint = 'It copies everything, even whether you go for the fish.';
+    ctx.font = `700 15px ${FONT}`;
+    fishIcon(W / 2 - ctx.measureText(hint).width / 2 - 6, cy + 14, 8);
+    text(hint, W / 2 + 14, cy + 15, 15, TEAL, 'center', '700');
+    arrow(W / 2 - 150, cy + 62, 'left', INK, 12); arrow(W / 2 - 122, cy + 62, 'right', INK, 12);
+    text('change lanes', W / 2 - 100, cy + 63, 18, INK, 'left', '700');
+    arrow(W / 2 + 52, cy + 62, 'up', INK, 12); text('jump', W / 2 + 72, cy + 63, 18, INK, 'left', '700');
+    text('A / D or arrow keys  ·  Space to jump  ·  or swipe', W / 2, cy + 98, 14, SUB, 'center', '600');
+    text('TAP TO START', W / 2, cy + 152, 24, TEAL);
   } else {
     const sk = memory.skills;
     text(`It remembers ${sk.jump} jumps and ${sk.dodge} dodges you showed it.`, W / 2, cy - 40, 18, INK, 'center', '600');
-    text(`${stats.starsToday ? `Today: ${'★'.repeat(stats.starsToday)}${'☆'.repeat(3 - stats.starsToday)}   ·   ` : stats.best ? `Best: ${stats.best} m   ·   ` : ''}Day ${streak} in a row`, W / 2, cy - 12, 16, SUB, 'center', '600');
-    if (dayNumber >= 2) text('New today: squeeze walls from the start. It has never been taught them.', W / 2, cy + 18, 14, RED, 'center', '700');
+    const todayBits = [];
+    if (stats.starsToday) todayBits.push(`Today: ${'★'.repeat(stats.starsToday)}${'☆'.repeat(3 - stats.starsToday)}`);
+    if (stats.fishToday) todayBits.push(`${stats.fishToday} fish`);
+    if (!todayBits.length && stats.best) todayBits.push(`Best: ${stats.best} m`);
+    todayBits.push(`Day ${streak} in a row`);
+    text(todayBits.join('   ·   '), W / 2, cy - 12, 16, SUB, 'center', '600');
+    const news = NEW_TODAY[Math.min(dayNumber, 4)];
+    if (news) text(`New today: ${news}`, W / 2, cy + 18, 14, RED, 'center', '700');
     button('run', W / 2 - 150, cy + 48, 300, 60, 'LET IT RUN', true, 24);
     button('teachAgain', W / 2 - 150, cy + 122, 145, 40, 'teach more', false, 16);
     button('forget', W / 2 + 5, cy + 122, 145, 40, 'forget all', false, 16);
   }
 }
 
+// What changes from day to day (the cat has never been taught any of it).
+const NEW_TODAY = { 2: 'squeeze walls from the start. It has never been taught them.', 3: 'holes in one lane. It has never seen them.', 4: 'squeeze walls and holes, from the start.' };
+const TOMORROW = { 1: 'Tomorrow: a new course, and squeeze walls it has never been taught.', 2: 'Tomorrow: a new course, and holes it has never seen.' };
+
 function star(x, y, r, on) {
   ctx.fillStyle = on ? TEAL : 'rgba(21,21,21,0.12)'; ctx.beginPath();
   for (let i = 0; i < 10; i++) { const a = -Math.PI / 2 + (i * Math.PI) / 5, rr = i % 2 ? r * 0.45 : r; ctx.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr); }
   ctx.closePath(); ctx.fill();
 }
+// The run as ten squares: cleared on its own, crashed there, or never reached.
+function segments(r) {
+  return Array.from({ length: 10 }, (_, i) => {
+    const a = (i / 10) * r.end, b = ((i + 1) / 10) * r.end;
+    if (r.crashes.some((x) => x >= a && x < b)) return 'crash';
+    return r.finished || r.metres >= b ? 'clear' : 'none';
+  });
+}
 function drawEnd() {
   overlay();
   const cy = H / 2;
-  if (lastRun.finished) {
-    text("TODAY'S COURSE: CLEARED", W / 2, cy - 178, 24, TEAL);
-    for (let i = 0; i < 3; i++) star(W / 2 - 80 + i * 80, cy - 112, 30, i < lastRun.stars);
-    text(lastRun.lessons === 0 ? 'All on its own. Perfect.' : `It needed ${lastRun.lessons} rescue lesson${lastRun.lessons === 1 ? '' : 's'}. Fewer lessons, more stars.`, W / 2, cy - 48, 19, INK, 'center', '600');
+  const r = lastRun;
+  if (r.finished) {
+    text("TODAY'S COURSE: CLEARED", W / 2, cy - 196, 24, TEAL);
+    for (let i = 0; i < 3; i++) star(W / 2 - 76 + i * 76, cy - 144, 28, i < r.stars);
+    text(r.lessons === 0 ? 'All on its own. Perfect.' : `It needed ${r.lessons} rescue lesson${r.lessons === 1 ? '' : 's'}. Fewer lessons, more stars.`, W / 2, cy - 92, 18, INK, 'center', '600');
   } else {
-    text(`${lastRun.metres} m`, W / 2, cy - 150, 80, INK, 'center', '900');
-    text(lastRun.newBest ? 'NEW BEST' : `best ${stats.best} m`, W / 2, cy - 92, 20, lastRun.newBest ? TEAL : SUB);
-    text(`It ran on its own with ${lastRun.lessons} rescue lesson${lastRun.lessons === 1 ? '' : 's'} from you, then ran out.`, W / 2, cy - 48, 18, INK, 'center', '600');
+    text(`${r.metres} m`, W / 2, cy - 180, 72, INK, 'center', '900');
+    text(r.newBest ? 'NEW BEST' : `best ${stats.best} m`, W / 2, cy - 128, 18, r.newBest ? TEAL : SUB);
+    text('It ran out of rescues. It keeps everything you taught it, so run again.', W / 2, cy - 92, 16, INK, 'center', '600');
   }
-  text('It keeps everything you taught it. Run again and it goes further.', W / 2, cy - 14, 16, SUB, 'center', '600');
-  text('Tomorrow: a new course, and walls it has never been taught.', W / 2, cy + 14, 14, RED, 'center', '700');
-  button('run', W / 2 - 150, cy + 48, 300, 60, 'RUN AGAIN', true, 24);
-  button('teachAgain', W / 2 - 150, cy + 122, 145, 40, 'teach more', false, 16);
-  button('forget', W / 2 + 5, cy + 122, 145, 40, 'forget all', false, 16);
+  const fishLine = `It caught ${r.fish} of ${r.fishTotal} fish on its own${r.newFishBest ? '  ·  best today' : ''}`;
+  ctx.font = `700 17px ${FONT}`;
+  const fw = ctx.measureText(fishLine).width;
+  fishIcon(W / 2 - fw / 2 - 6, cy - 58, 9);
+  text(fishLine, W / 2 + 14, cy - 57, 17, INK, 'center', '700');
+  // the run as ten squares
+  segments(r).forEach((k, i) => {
+    ctx.fillStyle = k === 'clear' ? TEAL : k === 'crash' ? RED : 'rgba(21,21,21,0.12)';
+    roundRect(W / 2 - 129 + i * 26, cy - 34, 22, 14, 3); ctx.fill();
+  });
+  text(TOMORROW[dayNumber] || 'Tomorrow: a new course.', W / 2, cy + 6, 14, RED, 'center', '700');
+  button('run', W / 2 - 150, cy + 30, 300, 58, 'RUN AGAIN', true, 24);
+  button('teachAgain', W / 2 - 190, cy + 102, 120, 40, 'teach more', false, 15);
+  button('share', W / 2 - 60, cy + 102, 120, 40, shareMsg ? shareMsg.text : 'share', false, 15);
+  button('forget', W / 2 + 70, cy + 102, 120, 40, 'forget all', false, 15);
+}
+
+// ---------- sharing ----------
+// A Wordle-style result: everyone runs the same course on the same day, so results compare.
+const LAUNCH = '2026-11-28';
+const GAME_URL = 'https://whenommmm.github.io/copycat/';
+let shareMsg = null;
+function shareText() {
+  const r = lastRun;
+  const stars = r.finished ? '★'.repeat(r.stars) + '☆'.repeat(3 - r.stars) : '☆☆☆';
+  const strip = segments(r).map((k) => (k === 'clear' ? '🟩' : k === 'crash' ? '🟥' : '⬜')).join('');
+  return `Copycat #${daysBetween(LAUNCH, today()) + 1} ${stars}\n🐟 ${r.fish}/${r.fishTotal} · ${r.metres} m · ${r.lessons} rescue${r.lessons === 1 ? '' : 's'}\n${strip}\n${GAME_URL}`;
+}
+async function share() {
+  const t = shareText();
+  try {
+    if (touchFirst && navigator.share) { await navigator.share({ text: t }); shareMsg = { text: 'shared ✓', life: 2.5 }; return; }
+    await navigator.clipboard.writeText(t);
+  } catch (e) {
+    const ta = Object.assign(document.createElement('textarea'), { value: t });
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); } catch (e2) { /* nothing more to try */ }
+    ta.remove();
+  }
+  shareMsg = { text: 'copied ✓', life: 2.5 };
 }
 
 function drawConfirm() {
@@ -479,12 +592,17 @@ function frame(now) {
     view = { ...B, s: A.s + (B.s - A.s) * e, x: A.x + (B.x - A.x) * e, y: A.y + (B.y - A.y) * e, dead: false };
   }
   const mode = phase === 'crashed' ? 'crashed' : phase === 'rewind' ? 'rewind' : (phase === 'teach' || phase === 'watch' || phase === 'rescue') ? 'run' : phase === 'toWatch' ? 'run' : 'idle';
-  view3d.render(view, { mode, speed: speedNow(), thinking: phase === 'watch' || phase === 'crashed', dt });
+  view3d.render(view, { mode, speed: speedNow(), thinking: phase === 'watch' || phase === 'crashed', dt, taken: caught.set });
   if (landed) { view3d.puff(cat.x); landed = false; }
 
   ctx.clearRect(0, 0, W, H);
   if (phase === 'watch') drawThought(view);
-  if (phase === 'crashed') { const p = catScreen(view, 1.5); text('?!', p.x, p.y - 10, 34, INK, 'center', '900'); }
+  if (phase === 'crashed') {
+    const p = catScreen(view, 1.2);
+    ctx.font = `900 34px ${FONT}`; ctx.lineWidth = 6; ctx.strokeStyle = '#ffffff'; ctx.lineJoin = 'round'; ctx.textAlign = 'center';
+    ctx.strokeText('?!', p.x, p.y - 10);
+    text('?!', p.x, p.y - 10, 34, INK, 'center', '900');
+  }
   if (phase === 'rewind') {
     ctx.fillStyle = 'rgba(62,140,154,0.14)'; ctx.fillRect(0, 0, W, H);
     for (let y = (now / 6) % 12; y < H; y += 12) { ctx.fillStyle = 'rgba(255,255,255,0.12)'; ctx.fillRect(0, y, W, 3); }
@@ -501,5 +619,5 @@ function frame(now) {
 }
 requestAnimationFrame(frame);
 
-window.__copycat = { get phase() { return phase; }, get metres() { return metres(); }, get memory() { return memory; }, get rescuesLeft() { return rescuesLeft; }, get cat() { return cat; }, get catLoaded() { return !!view3d.ready; }, get debugSize() { return view3d.debugSize; } };
+window.__copycat = { get phase() { return phase; }, get metres() { return metres(); }, get memory() { return memory; }, get rescuesLeft() { return rescuesLeft; }, get cat() { return cat; }, get catLoaded() { return !!view3d.ready; }, get debugSize() { return view3d.debugSize; }, get fish() { return { byCat: fishByCat(), byYou: fishByYou(), total: fish.length }; }, get lastRun() { return lastRun; }, shareText: () => shareText(), get day() { return dayNumber; }, get course() { return course; } };
 if (new URLSearchParams(location.search).has('debug')) window.__view3d = view3d;

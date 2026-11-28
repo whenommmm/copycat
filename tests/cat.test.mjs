@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { play, clone, teacher, teachAndRun, runWithRescues } from './sim.mjs';
-import { runCourse, runSpeed, teachCourse, newCat, step, features, possible, courseEnd } from '../js/world.js';
+import { runCourse, runSpeed, teachCourse, newCat, step, features, possible, courseEnd, makeFish } from '../js/world.js';
 import { Memory, Recorder } from '../js/brain.js';
 
 test('an untaught cat crashes at the first thing in its lane', () => {
@@ -44,6 +44,16 @@ test('it copies your style: a jumper teaches a jumper, a dodger teaches a dodger
   assert.ok(dodger.dodges > dodger.jumps, `dodger's cat: ${JSON.stringify(dodger)}`);
 });
 
+// The fish trade-off: a cat taught by a player who goes for fish goes for fish too, and catches far
+// more of them than a cat taught by a careful player, but it needs more rescues (fewer stars).
+test('a greedy teacher raises a greedy cat: more fish, more rescues', () => {
+  const seeds = [7, 8, 9, 10, 11, 12, 13, 14];
+  const total = (t) => seeds.map((s) => runWithRescues(t(), s)).reduce((a, r) => ({ fish: a.fish + r.fish, rescues: a.rescues + r.rescues }), { fish: 0, rescues: 0 });
+  const careful = total(() => teacher(0)), greedy = total(() => teacher(0, 1, { greedy: true }));
+  assert.ok(greedy.fish > careful.fish * 1.3, `fish: greedy ${greedy.fish} vs careful ${careful.fish}`);
+  assert.ok(greedy.rescues > careful.rescues, `rescues: greedy ${greedy.rescues} vs careful ${careful.rescues}`);
+});
+
 test('a rescue lesson fixes the mistake: most courses get finished with up to 3 rescues', () => {
   const results = [7, 8, 9, 10, 11, 12, 13, 14].map((s) => runWithRescues(teacher(0.08, 3), s));
   const finished = results.filter((r) => r.finished).length;
@@ -51,8 +61,8 @@ test('a rescue lesson fixes the mistake: most courses get finished with up to 3 
 });
 
 test('the perfect teacher can always clear the course, on day 1 and later days (it is fair)', () => {
-  for (const s of [7, 8, 9, 10, 11, 12]) {
-    assert.ok(!play(runCourse(s), teacher(0), { speedAt: runSpeed }).dead, `day 1 course ${s}`);
-    assert.ok(!play(runCourse(s, { day: 2 }), teacher(0), { speedAt: runSpeed }).dead, `day 2 course ${s}`);
+  for (const s of [7, 8, 9, 10, 11, 12]) for (const day of [1, 2, 3]) {
+    const course = runCourse(s, { day });
+    assert.ok(!play(course, teacher(0), { speedAt: runSpeed, fish: makeFish(course, s) }).dead, `day ${day} course ${s}`);
   }
 });

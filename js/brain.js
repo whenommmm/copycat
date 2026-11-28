@@ -9,16 +9,16 @@ import { T1 } from './world.js';
 const K = 3;
 // How much each feature matters when comparing two moments. In the air vs on the ground matters
 // most; then what's in its own lane, then the lanes beside it, then how soon; the row after next
-// counts for less.
-//               air  t1   own(low,tall,gap)  left right  t2   own2(low,tall,gap)  left2 right2
-const WEIGHTS = [6, 3.0, 3, 3, 3, 2.5, 2.5, 0.1, 0.2, 0.2, 0.2, 0.15, 0.15];
+// counts for less; fish count about as much as the lanes beside it.
+//               air  t1   own(low,tall,gap)  left right  t2   own2(low,tall,gap)  left2 right2  fish(own,left,right)
+const WEIGHTS = [6, 3.0, 3, 3, 3, 2.5, 2.5, 0.1, 0.2, 0.2, 0.2, 0.15, 0.15, 2, 2, 2];
 
 const MIRROR_ACTION = { run: 'run', jump: 'jump', left: 'right', right: 'left' };
 const MIRROR_PENALTY = 0.4;
-// features: [air, t1, ownLow, ownTall, ownGap, left, right, t2, ownLow2, ownTall2, ownGap2, left2, right2]
+// features: [air, t1, ownLow, ownTall, ownGap, left, right, t2, ownLow2, ownTall2, ownGap2, left2, right2, fishOwn, fishLeft, fishRight]
 function mirror(f) {
   const g = f.slice();
-  g[5] = f[6]; g[6] = f[5]; g[11] = f[12]; g[12] = f[11];
+  g[5] = f[6]; g[6] = f[5]; g[11] = f[12]; g[12] = f[11]; g[14] = f[15]; g[15] = f[14];
   return g;
 }
 
